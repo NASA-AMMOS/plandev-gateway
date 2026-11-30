@@ -25,6 +25,8 @@ This document provides detailed information about environment variables for the 
 | `PLANDEV_DB`                | Name of the PlanDev Posgres Database.                                                                 | `string` | plandev                                        |
 | `PLANDEV_DB_HOST`           | Hostname of the PlanDev Posgres Database.                                                             | `string` | localhost                                      |
 | `PLANDEV_DB_PORT`           | Port of the PlanDev Posgres Database.                                                                 | `number` | 5432                                           |
+| `PLANDEV_DB_SSL_MODE`       | TLS mode for the Postgres connection: `disable`, `require`, `verify-ca` or `verify-full` (see below). | `string` | (unset)                                        |
+| `PLANDEV_DB_SSL_ROOT_CERT`  | Path to a PEM CA certificate (bundle) for `verify-ca` / `verify-full`.                                | `string` | (unset)                                        |
 | `GATEWAY_DB_USER`           | Username of the Gateway DB User.                                                                      | `string` |                                                |
 | `GATEWAY_DB_PASSWORD`       | Password of the Gateway DB User.                                                                      | `string` |                                                |
 | `RATE_LIMITER_FILES_MAX`    | Max requests allowed every 15 minutes to file endpoints                                               | `number` | 1000                                           |
@@ -33,3 +35,15 @@ This document provides detailed information about environment variables for the 
 [algorithms]: https://github.com/auth0/node-jsonwebtoken#algorithms-supported
 [SSO authn]: https://nasa-ammos.github.io/plandev-docs/deployment/advanced-authentication
 [SSO authz]: https://nasa-ammos.github.io/plandev-docs/deployment/advanced-permissions
+
+## Database TLS
+
+`PLANDEV_DB_SSL_MODE` and `PLANDEV_DB_SSL_ROOT_CERT` behave the same as in the other PlanDev services (see [Database TLS](https://github.com/NASA-AMMOS/plandev/blob/develop/deployment/Environment.md#database-tls)):
+
+- unset: no change (node-postgres default, which honours `PGSSLMODE`)
+- `disable`: no TLS
+- `require`: TLS without certificate verification
+- `verify-ca`: TLS, certificate chain verified against `PLANDEV_DB_SSL_ROOT_CERT`, host name not checked
+- `verify-full`: TLS, certificate chain and host name verified (recommended)
+
+The gateway refuses to start if the mode is not one of these values, if a `verify-*` mode is set without `PLANDEV_DB_SSL_ROOT_CERT`, if that file cannot be read or is not a PEM certificate, or if `PLANDEV_DB_SSL_ROOT_CERT` is set while the mode is unset or `disable`.
