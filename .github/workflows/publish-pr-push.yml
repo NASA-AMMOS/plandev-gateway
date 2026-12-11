@@ -1,0 +1,115 @@
+# Pushes Docker images built by publish-pr-build.yml for pull requests labeled "publish".
+#
+# `workflow_run` always uses this file from the default branch, so a PR cannot change what this workflow does.
+# It holds the `packages: write` token, so it never executes anything from the PR:
+#   - the PR is looked up from the build run's head commit via the API; it must be open, still at that commit,
+#     and labeled "publish"
+#   - the artifact is only treated as an OCI image archive and copied to the registry; it is never run
+#   - the only tag ever pushed is `plandev-gateway:pr-<number>`, so PR images can't overwrite release tags
+#   - pushes for fork PRs wait for approval in the `fork-pr-publish` environment, so a maintainer reviews every
+#     fork commit before its image is published under nasa-ammos
+# The `fork-pr-publish` environment MUST be configured with required reviewers in the repository settings;
+# otherwise GitHub creates it on first use with no protection rules.
+# GitHub only runs this workflow once the file exists on the default branch.
+name: 'Publish PR (Push)'
+run-name: 'Publish PR image (${{ github.event.workflow_run.head_sha }})'
+
+on:
+  workflow_run:
+    workflows: ['Publish PR (Build)']
+    types: [completed]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  check:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      has_image: ${{ steps.artifact.outputs.has_image }}
+    steps:
+      # The build job is skipped for PRs without the "publish" label, so there is nothing to push.
+      - name: Check for image artifact
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+            --jq '[.artifacts[] | select(.name == "pr-image" and (.expired | not))] | length')
+          echo "has_image=$([[ "$count" == 1 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  push:
+    name: Push PR image
+    needs: check
+    if: needs.check.outputs.has_image == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.workflow_run.head_repository.full_name != github.repository && 'fork-pr-publish' || '' }}
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      pull-requests: read
+    env:
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      # Runs after any environment approval, so it reflects the PR's state at push time.
+      - name: Verify pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+          prs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f "head=$HEAD_OWNER:$HEAD_BRANCH" -f per_page=100)
+          pr_number=$(jq -r --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO" '
+            [.[] | select(
+              .head.sha == $sha and
+              .head.repo.full_name == $repo and
+              any(.labels[]; .name == "publish")
+            )] | if length == 1 then .[0].number else empty end
+          ' <<< "$prs")
+
+          if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::no open pr labeled 'publish' is at $HEAD_SHA (closed, unlabeled, or pushed since build)"
+            exit 1
+          fi
+          echo "PR_NUMBER=$pr_number" >> "$GITHUB_ENV"
+
+      - name: Download image artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: pr-image
+          path: ${{ runner.temp }}/pr-image
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Push Docker Image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/pr-image/image.tar"
+          [[ -f "$image" && ! -L "$image" ]]
+
+          echo "$GH_TOKEN" | skopeo login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+          trap 'skopeo logout "$REGISTRY"' EXIT
+          skopeo copy --all "oci-archive:$image" "docker://$REGISTRY/nasa-ammos/plandev-gateway:pr-$PR_NUMBER"
