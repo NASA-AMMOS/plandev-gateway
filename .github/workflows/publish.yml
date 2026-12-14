@@ -7,19 +7,17 @@ on:
       - dev-[0-9]+.[0-9]+.[0-9]+
     tags:
       - v*
-  pull_request:
-    types:
-      # publish images for PRs labeled "publish" whenever changed/labeled
-      [opened, reopened, synchronize, labeled]
+  # PRs labeled "publish" are handled by publish-pr-build.yml and publish-pr-push.yml
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
 
+permissions:
+  contents: read
+
 jobs:
   publish:
-    # for PRs, should only publish if it has "publish" label
-    if: ${{ (github.event_name != 'pull_request') || contains(github.event.pull_request.labels.*.name, 'publish') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
