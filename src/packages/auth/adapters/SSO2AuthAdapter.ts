@@ -30,16 +30,24 @@ export const SSO2AuthAdapter: AuthAdapter = {
     const redirectTo = req.url || '/';
     const redirectURL = `${AUTH_UI_URL}/?redirect=${encodeURIComponent(redirectTo)}`;
 
-    // Read identity from headers set by mod_auth_openidc
-    const username = req.headers['x-sub'] as string | undefined;
+    // Identity normally comes from headers set by the proxy (mod_auth_openidc). The plandev UI's
+    // server-side session check calls this gateway directly (bypassing the proxy), forwarding only the
+    // browser's cookies, so in that case ask the proxy who owns the session (see identityFromProxy).
+    let username = req.headers['x-sub'] as string | undefined;
+    let proxyGroups: string[] | null = null;
 
     if (!username) {
-      // No X-Sub header means user is not authenticated by the proxy
-      const redirectTo = req.url || '/';
-      const redirectURL = `${AUTH_UI_URL}/?redirect=${encodeURIComponent(redirectTo)}`;
+      const proxyIdentity = await identityFromProxy(req.headers['cookie']);
+      if (proxyIdentity) {
+        username = proxyIdentity.username;
+        proxyGroups = proxyIdentity.groups;
+      }
+    }
 
+    if (!username) {
+      // Neither proxy headers nor a valid proxy session: not authenticated
       return {
-        message: 'Not authenticated - no X-Sub header present',
+        message: 'Not authenticated - no X-Sub header or valid proxy session',
         redirectURL,
         success: false,
       };
@@ -48,9 +56,9 @@ export const SSO2AuthAdapter: AuthAdapter = {
     try {
       // Extract groups from X-Groups header (base64-encoded JSON)
       const groupsHeader = req.headers['x-groups'] as string | undefined;
-      let groupList: string[] = [];
+      let groupList: string[] = proxyGroups ?? [];
 
-      if (groupsHeader) {
+      if (proxyGroups === null && groupsHeader) {
         try {
           const decoded = Buffer.from(groupsHeader, 'base64').toString('utf-8');
           const groupMap = JSON.parse(decoded) as Record<string, boolean>;
@@ -143,5 +151,37 @@ export async function loginSSO2(userId: string, groupList: string[]): Promise<Au
       success: false,
       token: null,
     };
+  }
+}
+
+/**
+ * Ask the reverse proxy who owns the session cookie, via its CSSO-compatible /ssostatus endpoint.
+ * Used when the request reached the gateway without passing through the proxy (so without X-Sub).
+ * The cookie is validated by the proxy over TLS; nothing here trusts client-supplied identity.
+ * Enabled only when AUTH_SSO_STATUS_URL is set (e.g. https://plandev.moonfall.jpl.nasa.gov/ssostatus).
+ */
+async function identityFromProxy(cookie: string | undefined): Promise<{ groups: string[]; username: string } | null> {
+  const statusURL = process.env['AUTH_SSO_STATUS_URL'];
+  if (!statusURL || !cookie) {
+    return null;
+  }
+
+  try {
+    const resp = await fetch(statusURL, { headers: { cookie }, signal: AbortSignal.timeout(5000) });
+    if (!resp.ok) {
+      console.warn(`SSO2 proxy status check returned HTTP ${resp.status}`);
+      return null;
+    }
+    const body = (await resp.json()) as { authenticated?: boolean; groups?: Record<string, boolean>; sub?: string };
+    if (body.authenticated !== true || !body.sub) {
+      return null;
+    }
+    const groups = Object.entries(body.groups ?? {})
+      .filter(([, member]) => member)
+      .map(([name]) => name);
+    return { groups, username: body.sub };
+  } catch (err) {
+    console.warn('SSO2 proxy status check failed:', err);
+    return null;
   }
 }
