@@ -42,8 +42,7 @@ async function main(): Promise<void> {
       authHandler = CAMAuthAdapter;
       break;
     case 'sso2':
-      // Dev-only placeholder -- see SSO2AuthAdapter.ts. Real access control is the
-      // sso2csso-proxy EntraID gate in front of the site, not this adapter.
+      validateGroupRoleMappings();
       authHandler = SSO2AuthAdapter;
       break;
     default:
